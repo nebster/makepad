@@ -70,6 +70,10 @@ pub(super) fn publish_screens() {
         })
         .collect();
     *lock(&Shared::global().screens) = list;
+    // a spanning window follows the displays (`Win::span`)
+    for win in app().windows.borrow().iter().filter(|w| w.spanned.get() && !w.retired.get()) {
+        win.span();
+    }
 }
 
 /// Reads `NSApp.effectiveAppearance`, matching Aqua / DarkAqua (which also resolves the

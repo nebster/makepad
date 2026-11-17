@@ -51,6 +51,8 @@ pub struct Win {
     touch_began: Cell<f64>,
     touch_disqualified: Cell<bool>,
     pub retired: Cell<bool>,
+    /// a top-level window that covers every display (`MAKEPAD_SPAN_ALL_SCREENS`, `span`)
+    pub spanned: Cell<bool>,
     /// AppKit asked to close it (`windowShouldClose:`), and the platform sent its close
     /// (`WindowClose`: the person's request accepted, or the app's own close): a close
     /// without either is AppKit's own, said in the log (close_why.rs)
@@ -151,6 +153,7 @@ impl Win {
                 caption_press: Cell::new([0.0; 2]),
                 drag_answer: Cell::new(input::drag_response::NONE),
                 transparent: Cell::new(false),
+                spanned: Cell::new(false),
             }));
             let ptr = win as *const Win as *mut c_void;
             (*delegate).set_ivar("macos_window_ptr", ptr);
@@ -164,7 +167,7 @@ impl Win {
             } else if dropdown {
                 win.init_dropdown(size);
             } else {
-                win.init_window(kind, size, geom);
+                win.init_window(kind, size, geom, parent.is_none());
             }
 
             // the metal layer, as the old MetalWindow set it up
@@ -206,7 +209,7 @@ impl Win {
     }
 
     /// A titled / chromeless window (`MacosWindow::init`).
-    unsafe fn init_window(&self, kind: u32, size: NSSize, geom: [f32; 4]) {
+    unsafe fn init_window(&self, kind: u32, size: NSSize, geom: [f32; 4], top_level: bool) {
         let style = self.style;
         let borderless = kind == window_kind::CHROMELESS || style & window_style::BORDERLESS != 0;
         let mut mask = NSWindowStyleMask::NSFullSizeContentViewWindowMask as u64;
@@ -278,6 +281,11 @@ impl Win {
         // saved on; an exact capture size is not fitted (it may exceed any display)
         if style & window_style::EXACT_SIZE == 0 {
             self.fit_to_screens();
+        }
+        // MAKEPAD_SPAN_ALL_SCREENS: a top-level window covers every display (`span`).
+        if span_all_screens() && kind == window_kind::NORMAL && !self.popup && top_level {
+            self.spanned.set(true);
+            self.span();
         }
         let hidden_until_present = Shared::global().flags() & open_flags::HIDDEN_UNTIL_PRESENT != 0 && !Shared::global().revealed();
         if hidden_until_present {
@@ -1065,6 +1073,9 @@ impl Win {
 
     /// Position and outer size of the window.
     pub fn set_geom(&self, geom: [f32; 4]) {
+        if self.spanned.get() {
+            return;
+        }
         let [x, y, w, h] = geom.map(|v| v as f64);
         unsafe {
             let mut frame: NSRect = msg_send![self.window, frame];
@@ -1081,8 +1092,41 @@ impl Win {
         }
     }
 
+    /// A spanning window (`spanned`): borderless over the union of every display's frame,
+    /// above the menu bar, with the Dock and menu bar hidden while the app is in front.
+    /// Called when it is made and whenever the displays change.
+    pub fn span(&self) {
+        let all = screens();
+        if all.is_empty() {
+            return;
+        }
+        let (mut x0, mut y0, mut x1, mut y1) = (f64::MAX, f64::MAX, f64::MIN, f64::MIN);
+        for s in &all {
+            x0 = x0.min(s.bounds.x);
+            y0 = y0.min(s.bounds.y);
+            x1 = x1.max(s.bounds.x + s.bounds.w);
+            y1 = y1.max(s.bounds.y + s.bounds.h);
+        }
+        unsafe {
+            let () = msg_send![self.window, setStyleMask: NSWindowStyleMask::NSBorderlessWindowMask as u64];
+            let () = msg_send![self.window, setLevel: NSStatusWindowLevel];
+            let app: ObjcId = msg_send![class!(NSApplication), sharedApplication];
+            // NSApplicationPresentationHideDock (1 << 1) | NSApplicationPresentationHideMenuBar (1 << 3)
+            let () = msg_send![app, setPresentationOptions: (1u64 << 1) | (1u64 << 3)];
+            let frame = NSRect { origin: NSPoint { x: x0, y: y0 }, size: NSSize { width: x1 - x0, height: y1 - y0 } };
+            let () = msg_send![self.window, setFrame: frame display: YES];
+        }
+        if super::log_enabled() {
+            eprintln!("[appkit] window spans {} displays: {:.0},{:.0} {:.0}x{:.0}", all.len(), x0, y0, x1 - x0, y1 - y0);
+        }
+        self.send_geom();
+    }
+
     /// Moves and resizes the window so it sits entirely within one display's visible frame.
     pub fn fit_to_screens(&self) {
+        if self.spanned.get() {
+            return;
+        }
         let screens = screens();
         if screens.is_empty() {
             return;
@@ -1370,6 +1414,11 @@ pub fn set_layer_background(layer: ObjcId, alpha: f64) {
         let () = msg_send![layer, setBackgroundColor: color];
         CFRelease(color as *const c_void);
     }
+}
+
+/// `MAKEPAD_SPAN_ALL_SCREENS` is set: a top-level window covers every display.
+pub fn span_all_screens() -> bool {
+    relax_api::env::var_os("MAKEPAD_SPAN_ALL_SCREENS").is_some()
 }
 
 /// The displays currently attached, in Cocoa's global point space (bottom-left origin).

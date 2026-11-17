@@ -2796,6 +2796,17 @@ impl Window {
 }
 
 impl WindowRef {
+    /// Changes the window's declared chrome (`chrome` on `Window`) at run time, e.g.
+    /// `WindowChrome::None` while an app's window spans whole screens.
+    pub fn set_chrome(&self, cx: &mut Cx, chrome: WindowChrome) {
+        if let Some(mut inner) = self.borrow_mut() {
+            if inner.chrome != chrome {
+                inner.chrome = chrome;
+                inner.redraw(cx);
+            }
+        }
+    }
+
     pub fn begin_crossfade(&self, cx: &mut Cx, secs: f64, hold: bool) {
         if let Some(mut inner) = self.borrow_mut() {
             inner.begin_crossfade(cx, secs, hold);
