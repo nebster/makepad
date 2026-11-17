@@ -188,6 +188,10 @@ pub fn screens(cx: &Cx) -> Vec<WmScreen> {
             .map(|l| l.screens.clone())
             .unwrap_or_default();
     }
+    #[cfg(target_os = "macos")]
+    if span_all_screens() {
+        return span_screens(&makepad_widgets_core::makepad_platform::screens());
+    }
     standalone_screens(
         &makepad_widgets_core::makepad_platform::screens(),
         &makepad_widgets_core::makepad_platform::linux_screen_names(),
@@ -222,6 +226,39 @@ pub fn span_rect_for_window(cx: &Cx) -> Option<(f64, f64, f64, f64)> {
     span_rect(&screens, &ScreenSpan::Screens(names), None)
         .ok()
         .map(|(_, rect)| rect)
+}
+
+/// The environment switch that makes a macOS app's main window span every display
+/// (`MAKEPAD_SPAN_ALL_SCREENS`, any value); see [`span_screens`].
+pub fn span_all_screens() -> bool {
+    std::env::var_os("MAKEPAD_SPAN_ALL_SCREENS").is_some()
+}
+
+/// Platform screens (macOS: Cocoa global points, bottom-left origin) as the screens
+/// of a window spanning all of them: top-left origin, y down, relative to their
+/// union, sorted left to right and named `screen0`, `screen1`, ... in that order.
+pub fn span_screens(geoms: &[makepad_widgets_core::makepad_platform::ScreenGeom]) -> Vec<WmScreen> {
+    if geoms.is_empty() {
+        return Vec::new();
+    }
+    let left = geoms.iter().map(|g| g.bounds.pos.x).fold(f64::MAX, f64::min);
+    let top = geoms.iter().map(|g| g.bounds.pos.y + g.bounds.size.y).fold(f64::MIN, f64::max);
+    let mut list: Vec<WmScreen> = geoms
+        .iter()
+        .map(|g| WmScreen {
+            name: String::new(),
+            x: g.bounds.pos.x - left,
+            y: top - (g.bounds.pos.y + g.bounds.size.y),
+            w: g.bounds.size.x,
+            h: g.bounds.size.y,
+            primary: g.is_primary,
+        })
+        .collect();
+    list.sort_by(|a, b| a.x.total_cmp(&b.x));
+    for (i, screen) in list.iter_mut().enumerate() {
+        screen.name = format!("screen{i}");
+    }
+    list
 }
 
 /// Platform screens as [`WmScreen`]s: `geoms[i]` named `names[i]`, or
@@ -267,9 +304,10 @@ pub fn standalone_screens(
 /// primary/first screen -- no live screens; windowed Linux never has any,
 /// so it always lands here).
 ///
-/// Standalone on every other backend (macOS, Windows, wasm,
-/// Android): not yet implemented; returns false (nothing recorded,
-/// nothing asked) regardless of `span`.
+/// Standalone on macOS: with `MAKEPAD_SPAN_ALL_SCREENS` set the window
+/// already spans every display, so this returns true and asks nothing;
+/// without it, and on Windows, wasm and Android: not yet implemented;
+/// returns false (nothing recorded, nothing asked) regardless of `span`.
 pub fn set_fullscreen_span(cx: &Cx, span: Option<ScreenSpan>) -> bool {
     if hosted(cx) {
         return send(cx, &WmRequest::SetFullscreenSpan { span });
@@ -310,11 +348,18 @@ fn standalone_current_span() -> Option<Vec<String>> {
 
 #[cfg(not(target_os = "linux"))]
 fn standalone_set_fullscreen_span(_span: Option<ScreenSpan>) -> bool {
+    // macOS honours the span only through the `MAKEPAD_SPAN_ALL_SCREENS` switch
+    if cfg!(target_os = "macos") && span_all_screens() {
+        return true;
+    }
     false
 }
 
 #[cfg(not(target_os = "linux"))]
 fn standalone_current_span() -> Option<Vec<String>> {
+    if cfg!(target_os = "macos") && span_all_screens() {
+        return Some(span_screens(&makepad_widgets_core::makepad_platform::screens()).into_iter().map(|s| s.name).collect());
+    }
     None
 }
 
@@ -563,6 +608,29 @@ mod tests {
         // A Screens event is not a request, nor the raw tiled-fullscreen note.
         assert_eq!(WmRequest::parse(&WmEvent::Screens { screens: Vec::new(), span: None }.to_json()), None);
         assert!(WmEvent::parse(r#"{"wm_fullscreen":true}"#).is_none());
+    }
+
+    #[test]
+    fn span_screens_flips_sorts_and_names_left_to_right() {
+        let geom = |x: f64, y: f64, w: f64, h: f64, primary: bool| ScreenGeom {
+            bounds: Rect { pos: dvec2(x, y), size: dvec2(w, h) },
+            work_area: Rect { pos: dvec2(x, y), size: dvec2(w, h) },
+            is_primary: primary,
+        };
+        // Cocoa points, bottom-left origin: a 1728x1117 laptop (primary) and a
+        // 1920x1080 display to its LEFT, tops aligned (so its y is 1117-1080 = 37),
+        // listed primary first as NSScreen.screens lists them.
+        let screens = span_screens(&[geom(0.0, 0.0, 1728.0, 1117.0, true), geom(-1920.0, 37.0, 1920.0, 1080.0, false)]);
+        let got: Vec<(String, f64, f64, f64, f64, bool)> =
+            screens.iter().map(|s| (s.name.clone(), s.x, s.y, s.w, s.h, s.primary)).collect();
+        assert_eq!(
+            got,
+            vec![
+                ("screen0".to_string(), 0.0, 0.0, 1920.0, 1080.0, false),
+                ("screen1".to_string(), 1920.0, 0.0, 1728.0, 1117.0, true),
+            ]
+        );
+        assert!(span_screens(&[]).is_empty());
     }
 
     #[test]
