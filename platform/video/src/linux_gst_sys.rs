@@ -156,6 +156,23 @@ pub struct GstBufferRepr {
     pub offset_end: u64,
 }
 
+/// `GstPadProbeInfo` head — PUBLIC ABI (gstpad.h): the probe's type, its id
+/// and the data (a buffer, for a buffer probe), which a callback may replace.
+#[repr(C)]
+pub struct GstPadProbeInfoRepr {
+    pub ptype: c_uint,
+    pub id: std::ffi::c_ulong,
+    pub data: *mut c_void,
+}
+
+pub type GstPadProbeCallback = unsafe extern "C" fn(*mut c_void, *mut GstPadProbeInfoRepr, *mut c_void) -> c_int;
+
+pub const GST_PAD_PROBE_TYPE_BUFFER: c_uint = 1 << 4;
+pub const GST_PAD_PROBE_OK: c_int = 1;
+pub const GST_PAD_PROBE_REMOVE: c_int = 2;
+/// `GST_BUFFER_COPY_ALL`: flags, timestamps, metadata and (shared) memory.
+pub const GST_BUFFER_COPY_ALL: c_uint = 0b1111;
+
 /// `GstMessage` head — PUBLIC ABI (gstmessage.h): `GST_MESSAGE_TYPE()` is
 /// this field access.
 #[repr(C)]
@@ -337,6 +354,8 @@ gst_fns! {
     gst.gst_element_get_factory: fn(*mut GstElement) -> *mut c_void;
     gst.gst_element_factory_get_metadata: fn(*mut c_void, *const c_char) -> *const c_char;
     gst.gst_pad_get_current_caps: fn(*mut c_void) -> *mut GstCaps;
+    gst.gst_pad_add_probe: fn(*mut c_void, c_uint, GstPadProbeCallback, *mut c_void, *mut c_void) -> std::ffi::c_ulong;
+    gst.gst_buffer_copy_region: fn(*mut GstBuffer, c_uint, usize, usize) -> *mut GstBuffer;
     gstapp.gst_app_src_push_buffer: fn(*mut GstElement, *mut GstBuffer) -> c_int;
     gstapp.gst_app_src_get_current_level_bytes: fn(*mut GstElement) -> u64;
     gstapp.gst_app_src_end_of_stream: fn(*mut GstElement) -> c_int;

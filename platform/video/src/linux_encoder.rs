@@ -17,7 +17,7 @@
 use crate::linux_gst_sys::*;
 use crate::nv12;
 use crate::{VideoColor, VideoFileCodec, VideoFileEncoderOptions, VideoFileError, VideoTransformInfo};
-use std::ffi::{c_void, CString};
+use std::ffi::{c_int, c_void, CString};
 
 const HNS_PER_SECOND: u128 = 10_000_000;
 
@@ -79,6 +79,58 @@ pub(crate) fn color_to_colorimetry(color: VideoColor) -> String {
         VideoPrimaries::Bt2020 => 7,
     };
     format!("{range}:{matrix}:{transfer}:{primaries}")
+}
+
+/// Where the frame x265 wrote begins in x265enc's first output, when a header block
+/// precedes it: at its last VPS start code, if the output holds more than one.
+///
+/// x265enc before GStreamer 1.28 prepends to its first output the stream headers it asks
+/// x265 for after encoding that frame (fixed upstream by caching them at start, 5801dd05).
+/// x265 then hands back the frame's NAL units as well, and in an all-intra stream
+/// (keyint 1 forces repeat-headers) the frame holds its own VPS/SPS/PPS: x265enc sizes its
+/// block over every parameter set it sees but fills it with one of each, so a VPS+SPS+PPS's
+/// worth of uninitialised bytes sits between the block and the frame. If those bytes hold a
+/// start code, h265parse takes them for a slice and the real picture for a second access
+/// unit, which has no PTS, and mp4mux fails the encode ("Buffer has no PTS"). The frame
+/// repeats everything the block carries, and its slice data is escaped (it holds no start
+/// code), so its parameter sets begin at the last VPS start code and everything before goes.
+fn frame_after_prepended_headers(au: &[u8]) -> Option<usize> {
+    const VPS: [u8; 6] = [0, 0, 0, 1, 0x40, 0x01];
+    let mut found = au.windows(VPS.len()).enumerate().filter(|(_, w)| *w == VPS).map(|(i, _)| i);
+    let first = found.next()?;
+    found.last().filter(|&last| last > first)
+}
+
+/// A one-shot buffer probe on x265enc's source pad: its first output loses the header
+/// block x265enc prepends (see [`frame_after_prepended_headers`]), keeping its timestamps.
+unsafe extern "C" fn drop_prepended_headers(_pad: *mut c_void, info: *mut GstPadProbeInfoRepr, _user: *mut c_void) -> c_int {
+    unsafe {
+        let Some(gst) = LibGst::get() else { return GST_PAD_PROBE_REMOVE };
+        let buffer = (*info).data as *mut GstBuffer;
+        if buffer.is_null() {
+            return GST_PAD_PROBE_OK;
+        }
+        let mut map = GstMapInfo::default();
+        if (gst.gst_buffer_map)(buffer, &mut map, GST_MAP_READ) == 0 {
+            return GST_PAD_PROBE_REMOVE;
+        }
+        let size = map.size;
+        let cut = frame_after_prepended_headers(std::slice::from_raw_parts(map.data, size));
+        (gst.gst_buffer_unmap)(buffer, &mut map);
+        if let Some(at) = cut {
+            let trimmed = (gst.gst_buffer_copy_region)(buffer, GST_BUFFER_COPY_ALL, at, size - at);
+            if !trimmed.is_null() {
+                // A region that does not start at 0 is given no PTS/DTS by the copy.
+                let (from, to) = (buffer as *const GstBufferRepr, trimmed as *mut GstBufferRepr);
+                (*to).pts = (*from).pts;
+                (*to).dts = (*from).dts;
+                (*to).duration = (*from).duration;
+                (gst.gst_mini_object_unref)(buffer);
+                (*info).data = trimmed;
+            }
+        }
+        GST_PAD_PROBE_REMOVE
+    }
 }
 
 /// Frames of encoder delay at the start of an AAC-LC stream.
@@ -162,6 +214,20 @@ impl LinuxVideoFileEncoder {
             let enc_name = CString::new("enc").unwrap();
             let enc = (gst.gst_bin_get_by_name)(pipeline, enc_name.as_ptr());
             let bitrate = if enc.is_null() { None } else { gst.set_uint_in_range(enc, "bitrate", kbps) };
+            if !enc.is_null() && matches!(options.codec, VideoFileCodec::H265 | VideoFileCodec::H265Alpha) {
+                let src = CString::new("src").unwrap();
+                let pad = (gst.gst_element_get_static_pad)(enc, src.as_ptr());
+                if !pad.is_null() {
+                    (gst.gst_pad_add_probe)(
+                        pad,
+                        GST_PAD_PROBE_TYPE_BUFFER,
+                        drop_prepended_headers,
+                        std::ptr::null_mut(),
+                        std::ptr::null_mut(),
+                    );
+                    (gst.gst_object_unref)(pad);
+                }
+            }
             if !enc.is_null() {
                 (gst.gst_object_unref)(enc as *mut c_void);
             }
@@ -471,6 +537,53 @@ mod tests {
         let _ = std::fs::remove_file(&path);
         println!("a {w}x{h} noise frame: {default} bytes at the default bitrate, {past} asked past the range");
         assert!(past > default * 2, "asked past the range: {past} bytes, at the default: {default}");
+    }
+
+    /// The cut keeps the frame's own parameter sets: the last of several VPS start codes,
+    /// none when there is one (a stream whose frames carry no headers, or a later frame).
+    #[test]
+    fn the_frame_starts_at_its_own_vps() {
+        let vps = [0u8, 0, 0, 1, 0x40, 0x01, 0x0c];
+        let mut au = vps.to_vec();
+        au.extend_from_slice(&[0, 0, 1, 0x4e, 0x01, 0, 0, 1, 0x02, 0x01]); // junk with a start code
+        let at = au.len();
+        au.extend_from_slice(&vps);
+        au.extend_from_slice(&[0, 0, 0, 1, 0x28, 0x01, 0xaf]);
+        assert_eq!(frame_after_prepended_headers(&au), Some(at));
+        assert_eq!(frame_after_prepended_headers(&au[at..]), None);
+        assert_eq!(frame_after_prepended_headers(&[0, 0, 0, 1, 0x28, 0x01]), None);
+    }
+
+    /// A keyframe-only HEVC still carries x265's parameter sets and settings once, in its
+    /// frame. x265 repeats them in every keyframe of an all-intra stream, and x265enc before
+    /// GStreamer 1.28 also prepends its own copy, taken after the frame is encoded and so
+    /// counting the frame's VPS/SPS/PPS as well: the block it allocates is that much longer
+    /// than what it writes, and the uninitialised tail sat in the stream. When those bytes
+    /// held a start code, h265parse split the picture off into an access unit with no PTS
+    /// and mp4mux refused it ("Buffer has no PTS"), now and then, with the heap.
+    #[test]
+    fn a_keyframe_only_hevc_still_carries_its_headers_once() {
+        let (w, h) = (282u32, 512u32);
+        let frame = vec![128u8; nv12::nv12_frame_size(w, h)];
+        let path = std::env::temp_dir().join(format!("linux-enc-headers-{}.mp4", std::process::id()));
+        let text = path.to_string_lossy().into_owned();
+        let options = VideoFileEncoderOptions {
+            codec: VideoFileCodec::H265,
+            width: w,
+            height: h,
+            fps_num: 1,
+            fps_den: 1,
+            video_bitrate_bps: 2_000_000,
+            keyframe_only: true,
+            ..Default::default()
+        };
+        let mut enc = LinuxVideoFileEncoder::new(&text, &options).expect("encoder");
+        enc.push_frame_nv12(&frame, Some(0)).expect("frame");
+        enc.finish().expect("finish");
+        let bytes = std::fs::read(&path).expect("written");
+        let _ = std::fs::remove_file(&path);
+        let settings = bytes.windows(11).filter(|w| *w == b"x265 (build").count();
+        assert_eq!(settings, 1, "x265's settings SEI appears {settings} times in the still");
     }
 
     /// 24 frames of grey + one second of a 440 Hz tone, muxed to MP4: the file must
