@@ -1,8 +1,6 @@
+use crate::plain_web_socket::{handle_outgoing_message, write_client_frame};
 use crate::types::{HttpRequest, WebSocketMessage};
-use crate::web_socket_parser::{
-    WebSocketMessage as ParsedWebSocketMessage, WebSocketMessageFormat, WebSocketMessageHeader,
-    WebSocketParser, SERVER_WEB_SOCKET_PONG_MESSAGE,
-};
+use crate::web_socket_parser::{WebSocketMessage as ParsedWebSocketMessage, WebSocketParser};
 use makepad_live_id::LiveId;
 use std::{
     io::{Read, Write},
@@ -176,25 +174,6 @@ impl LinuxWebSocket {
     }
 }
 
-fn handle_outgoing_message(stream: &mut SocketStream, msg: WebSocketMessage) -> bool {
-    match msg {
-        WebSocketMessage::Binary(data) => {
-            let header =
-                WebSocketMessageHeader::from_len(data.len(), WebSocketMessageFormat::Binary, false);
-            write_all_no_error(stream, header.as_slice()) || write_all_no_error(stream, &data)
-        }
-        WebSocketMessage::String(data) => {
-            let header =
-                WebSocketMessageHeader::from_len(data.len(), WebSocketMessageFormat::Text, false);
-            write_all_no_error(stream, header.as_slice())
-                || write_all_no_error(stream, data.as_bytes())
-        }
-        WebSocketMessage::Closed => true,
-        WebSocketMessage::Opened => false,
-        WebSocketMessage::Error(_) => false,
-    }
-}
-
 fn parse_incoming(
     web_socket: &mut WebSocketParser,
     stream: &mut SocketStream,
@@ -203,8 +182,8 @@ fn parse_incoming(
     bytes: &[u8],
 ) {
     web_socket.parse(bytes, |result| match result {
-        Ok(ParsedWebSocketMessage::Ping(_)) => {
-            if write_all_no_error(stream, &SERVER_WEB_SOCKET_PONG_MESSAGE) {
+        Ok(ParsedWebSocketMessage::Ping(data)) => {
+            if write_client_frame(stream, 10, data.to_vec()) {
                 *done = true;
                 let _ = rx_sender.send(WebSocketMessage::Error("Pong message send failed".into()));
             }

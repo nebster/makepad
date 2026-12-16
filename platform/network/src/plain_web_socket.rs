@@ -1,7 +1,6 @@
 use crate::types::{HttpRequest, WebSocketMessage};
 use crate::web_socket_parser::{
-    WebSocketMessage as ParsedWebSocketMessage, WebSocketMessageFormat, WebSocketMessageHeader,
-    WebSocketParser, SERVER_WEB_SOCKET_PONG_MESSAGE,
+    WebSocketMessage as ParsedWebSocketMessage, WebSocketMessageHeader, WebSocketParser,
 };
 use makepad_live_id::LiveId;
 use std::{
@@ -42,7 +41,7 @@ pub struct PlainWebSocket {
 
 enum Outgoing {
     Message(WebSocketMessage),
-    Pong,
+    Pong(Vec<u8>),
 }
 
 impl Drop for PlainWebSocket {
@@ -197,9 +196,7 @@ impl PlainWebSocket {
                     Outgoing::Message(message) => {
                         handle_outgoing_message(&mut write_stream, message)
                     }
-                    Outgoing::Pong => {
-                        write_all_no_error(&mut write_stream, &SERVER_WEB_SOCKET_PONG_MESSAGE)
-                    }
+                    Outgoing::Pong(data) => write_client_frame(&mut write_stream, 10, data),
                 };
                 if failed {
                     let _ = writer_events.send(WebSocketMessage::Error(
@@ -330,7 +327,7 @@ impl PlainWebSocket {
                 let failed = match message {
                     Outgoing::Message(WebSocketMessage::Closed) => break,
                     Outgoing::Message(message) => handle_outgoing_message(&mut *s, message),
-                    Outgoing::Pong => write_all_no_error(&mut *s, &SERVER_WEB_SOCKET_PONG_MESSAGE),
+                    Outgoing::Pong(data) => write_client_frame(&mut *s, 10, data),
                 };
                 if failed {
                     let _ = writer_events.send(WebSocketMessage::Error("Failed to send websocket data".into()));
@@ -400,19 +397,17 @@ impl PlainWebSocket {
     }
 }
 
-fn handle_outgoing_message(stream: &mut dyn Write, msg: WebSocketMessage) -> bool {
+pub(crate) fn write_client_frame(stream: &mut dyn Write, opcode: u8, mut data: Vec<u8>) -> bool {
+    let Ok(header) = WebSocketMessageHeader::client(opcode, &mut data) else {
+        return true;
+    };
+    write_all_no_error(stream, header.as_slice()) || write_all_no_error(stream, &data)
+}
+
+pub(crate) fn handle_outgoing_message(stream: &mut dyn Write, msg: WebSocketMessage) -> bool {
     match msg {
-        WebSocketMessage::Binary(data) => {
-            let header =
-                WebSocketMessageHeader::from_len(data.len(), WebSocketMessageFormat::Binary, false);
-            write_all_no_error(stream, header.as_slice()) || write_all_no_error(stream, &data)
-        }
-        WebSocketMessage::String(data) => {
-            let header =
-                WebSocketMessageHeader::from_len(data.len(), WebSocketMessageFormat::Text, false);
-            write_all_no_error(stream, header.as_slice())
-                || write_all_no_error(stream, data.as_bytes())
-        }
+        WebSocketMessage::Binary(data) => write_client_frame(stream, 2, data),
+        WebSocketMessage::String(data) => write_client_frame(stream, 1, data.into_bytes()),
         WebSocketMessage::Closed => true,
         WebSocketMessage::Opened => false,
         WebSocketMessage::Error(_) => false,
@@ -427,8 +422,8 @@ fn parse_incoming(
     bytes: &[u8],
 ) {
     web_socket.parse(bytes, |result| match result {
-        Ok(ParsedWebSocketMessage::Ping(_)) => {
-            if reply_sender.send(Outgoing::Pong).is_err() {
+        Ok(ParsedWebSocketMessage::Ping(data)) => {
+            if reply_sender.send(Outgoing::Pong(data.to_vec())).is_err() {
                 *done = true;
                 let _ = rx_sender.send(WebSocketMessage::Error("Pong message send failed".into()));
             }
@@ -526,4 +521,52 @@ fn find_header_end(data: &[u8]) -> Option<usize> {
     data.windows(4)
         .position(|window| window == b"\r\n\r\n")
         .map(|index| index + 4)
+}
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod client_tests {
+    use super::*;
+
+    fn check_frame(frame: &[u8], opcode: u8, payload: &[u8]) {
+        assert_eq!(frame[0], 0x80 | opcode);
+        assert_ne!(frame[1] & 0x80, 0, "missing client mask");
+        let (len, start) = match frame[1] & 0x7f {
+            126 => (u16::from_be_bytes(frame[2..4].try_into().unwrap()) as usize, 4),
+            127 => (u64::from_be_bytes(frame[2..10].try_into().unwrap()) as usize, 10),
+            len => (len as usize, 2),
+        };
+        assert_eq!(len, payload.len());
+        let (key, data) = frame[start..].split_at(4);
+        assert_eq!(data.len(), len);
+        for (i, byte) in data.iter().enumerate() {
+            assert_eq!(byte ^ key[i % 4], payload[i]);
+        }
+    }
+
+    #[test]
+    fn client_pong_echoes_ping_payload_with_a_mask() {
+        let (replies, rx) = channel();
+        let (events, _events_rx) = channel();
+        let mut done = false;
+        parse_incoming(&mut WebSocketParser::new(), &replies, &events, &mut done, b"\x89\x03abc");
+        let Outgoing::Pong(data) = rx.try_recv().unwrap() else {
+            panic!("expected a pong");
+        };
+        let mut frame = Vec::new();
+        assert!(!write_client_frame(&mut frame, 10, data));
+        check_frame(&frame, 10, b"abc");
+    }
+
+    #[test]
+    fn outgoing_messages_use_client_masks() {
+        let mut frame = Vec::new();
+        assert!(!handle_outgoing_message(&mut frame, WebSocketMessage::String("Hello".into())));
+        check_frame(&frame, 1, b"Hello");
+        for len in [0, 125, 126, 65535, 65536] {
+            let data = vec![0xab; len];
+            frame.clear();
+            assert!(!handle_outgoing_message(&mut frame, WebSocketMessage::Binary(data.clone())));
+            check_frame(&frame, 2, &data);
+        }
+    }
 }

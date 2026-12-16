@@ -132,6 +132,34 @@ impl WebSocketMessageHeader {
         }
     }
 
+    // RFC 6455 §5.3 requires a fresh unpredictable key for each client frame.
+    // The caller owns the payload, so mask in place even for large messages.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn client(opcode: u8, payload: &mut [u8]) -> std::io::Result<Self> {
+        let format = if opcode == 1 {
+            WebSocketMessageFormat::Text
+        } else {
+            WebSocketMessageFormat::Binary
+        };
+        let mut header = Self::from_len(payload.len(), format, false);
+        header.data[0] = 0x80 | opcode;
+        header.data[1] |= 0x80;
+        header.masked = true;
+        let key = &mut header.data[header.len..header.len + 4];
+        crate::tls::os_random(key)?;
+        for (i, byte) in payload.iter_mut().enumerate() {
+            *byte ^= key[i % 4];
+        }
+        header.len += 4;
+        Ok(header)
+    }
+
+    // The browser handles masking itself and never uses the TCP writer.
+    #[cfg(target_arch = "wasm32")]
+    pub(crate) fn client(_: u8, _: &mut [u8]) -> std::io::Result<Self> {
+        Err(std::io::ErrorKind::Unsupported.into())
+    }
+
     pub fn as_slice(&self) -> &[u8] {
         &self.data[0..self.len]
     }
